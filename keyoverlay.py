@@ -15,6 +15,7 @@ transform 矩阵），再用 Pillow 逐元素栅格化。因此形状、圆角�
     python keyoverlay.py --solid         # 取消点击穿透
     python keyoverlay.py --preview out.png [--pressed W,LMB]
     python keyoverlay.py --toggle-vk 0x78 --quit-vk 0x79
+    python keyoverlay.py --no-arrow      # 关掉鼠标中间的 360° 方向箭头
 
 运行中：F9 隐藏/显示，F10 退出；控制面板可切换经典/扩展/五列布局。
 """
@@ -32,6 +33,12 @@ from collections import OrderedDict
 from ctypes import wintypes
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+# 鼠标 360° 方向箭头（见 mouse_arrow.py）。可选：文件不在就只是没有箭头，其它照常。
+try:
+    import mouse_arrow
+except Exception:
+    mouse_arrow = None
 
 # 打包成 exe（PyInstaller）后：__file__ 指向临时解包目录，exe 实际在 sys.executable 旁边。
 # HERE 用来放日志等"要留得住"的文件；_RES 用来找打包进去的只读资源。
@@ -477,6 +484,68 @@ def _with_shadow(im):
     return canvas
 
 
+# ============================ 方向箭头的落点 ============================
+# 箭头画在鼠标"背部"（按键区下面那块空白）的正中央，所以只需要知道两件事：
+# 鼠标在设计稿里的外接框，以及换算到最终贴图的尺寸。
+# 不改变 render() 的画布大小，浮层尺寸一个像素都不变。
+_MOUSE_NAMES = {"LMB", "RMB", "MMB", "X1", "X2"}
+_ARROW_AT = {"key": None, "cx": 0.0, "cy": 0.0, "r": 0.0}
+
+
+def _mouse_box():
+    """鼠标图案的外接框，外加"按键区底边"（鼠标背部上沿）；没有鼠标返回 (None, None)。
+
+    背部 = 按键区底边 ~ 鼠标下沿这一段空白区域，箭头就画在这块的正中，
+    这样不会压在左右键、滚轮和侧键上。
+
+    鼠标的轮廓元素（比如 mouse-body）本身不带 pressed 映射，但设计稿里统一以
+    "mouse-" 开头，所以按 id 前缀一起捞进来；否则包围框只剩按键那一段，
+    算出来的"背部中心"会整体偏上。
+    """
+    es = [e["bbox"] for e in ART
+          if (e["id"] or "").startswith("mouse-") or e["press"] in _MOUSE_NAMES]
+    if not es:
+        return None, None
+    box = (min(b[0] for b in es), min(b[1] for b in es),
+           max(b[2] for b in es), max(b[3] for b in es))
+    buttons = [e["bbox"] for e in ART if e["press"] in ("LMB", "RMB", "MMB")]
+    split = max(b[3] for b in buttons) if buttons else None
+    return box, split
+
+
+def _art_to_img(x, y, scale, bg):
+    """设计稿坐标 -> 最终贴图坐标（照 render() 的缩放、可视图框、投影边距复算一遍）。"""
+    k = scale * SS
+    box = (0, 0, SVG_W, SVG_H) if bg else (BX0, BY0, BX1, BY1)
+    pad = int(round(ART_SCALE * k * 4))
+    ox = pad - int(round(box[0] * ART_SCALE * k))
+    oy = pad - int(round(box[1] * ART_SCALE * k))
+    m = SHADOW_MARGIN if SHADOW else 0
+    return ((ox + x * ART_SCALE * k) / SS + m, (oy + y * ART_SCALE * k) / SS + m)
+
+
+def _arrow_target(scale, bg):
+    """箭头圆心与半径（最终贴图像素）。按缩放 / 布局 / 底板缓存，每帧只查表。"""
+    key = (round(scale, 3), bool(bg), SVG_FILE)
+    if _ARROW_AT["key"] == key:
+        return _ARROW_AT["cx"], _ARROW_AT["cy"], _ARROW_AT["r"]
+    box, split = _mouse_box()
+    if not box:
+        _ARROW_AT.update(key=key, cx=0.0, cy=0.0, r=0.0)
+        return 0.0, 0.0, 0.0
+    h = box[3] - box[1]
+    w = box[2] - box[0]
+    # 背部区域：按键区底边往下到鼠标下沿。按键区太高（自定义设计稿）就退回整个鼠标的中心。
+    top = split if (split is not None and box[3] - split > h * 0.22) else box[1]
+    cy_svg = (top + box[3]) / 2.0
+    half = min((box[3] - top) / 2.0, w / 2.0 * 0.86)   # 竖向优先，别顶到侧键
+    cx, cy = _art_to_img((box[0] + box[2]) / 2.0, cy_svg, scale, bg)
+    k = mouse_arrow.CFG["radius"] if mouse_arrow is not None else 0.80
+    r = half * k * ART_SCALE * scale
+    _ARROW_AT.update(key=key, cx=cx, cy=cy, r=r)
+    return cx, cy, r
+
+
 # ============================ Win32 ============================
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -687,6 +756,24 @@ def set_move_mode(on, img=None):
     print("移动模式：" + ("开（拖完再按一次）" if on else "关"))
 
 
+def set_arrow(on):
+    """开关方向箭头：面板勾选/取消、命令行 --arrow / --no-arrow 都走这里。
+
+    关掉时顺手清掉累积状态，屏幕上的箭头由主循环收到 CMD["redraw"] 后擦掉。
+    """
+    on = bool(on) and mouse_arrow is not None
+    if on == ARROW["on"]:
+        return
+    ARROW["on"] = on
+    _FEED_MOVE[0] = on
+    if mouse_arrow is not None:
+        mouse_arrow.reset()
+    save_config(arrow=on)
+    CMD["redraw"] = True
+    panel_update()
+    print("方向箭头：" + ("开" if on else "关"))
+
+
 def paint(hwnd, img):
     """按当前模式把一帧贴到窗口上（移动模式叠一层虚线提示）。"""
     if _MOVE["on"]:
@@ -841,6 +928,7 @@ def hotkey_pressed(vk):
 # 滚轮没有"按住"这种状态，GetAsyncKeyState 读不到；低层鼠标钩子又会给整机输入加延迟。
 # Raw Input 是"旁路复制"：系统把鼠标事件复制一份给我们，不拦截、不影响其它程序。
 RI_MOUSE_WHEEL = 0x0400
+MOUSE_MOVE_ABSOLUTE = 0x0001     # 远控/数位板给的是屏幕绝对坐标，不是位移
 RIDEV_INPUTSINK = 0x00000100
 RID_INPUT = 0x10000003
 RIM_TYPEMOUSE = 0
@@ -848,6 +936,24 @@ WM_INPUT = 0x00FF
 WHEEL_HOLD = 0.07          # 一次滚格亮多久（秒）
 
 _WHEEL = {"up": 0.0, "down": 0.0}
+_ABS_POS = {"x": None, "y": None}   # 绝对坐标模式下记上一次的位置，用来差分
+ARROW = {"on": True}                # 方向箭头总开关（面板里可勾选，存 overlay.json）
+_FEED_MOVE = [False]                # 箭头关掉后就不再累加位移（省一点，也不让浮点数越滚越大）
+
+
+def _feed_move(mx, my, absolute):
+    """把一条鼠标位移喂给方向箭头；绝对坐标（RDP、数位板）自己差分成位移。"""
+    if not _FEED_MOVE[0] or not (mx or my):
+        return
+    if absolute:
+        if _ABS_POS["x"] is None:
+            _ABS_POS["x"], _ABS_POS["y"] = mx, my
+            return
+        mx -= _ABS_POS["x"]
+        my -= _ABS_POS["y"]
+        _ABS_POS["x"] += mx
+        _ABS_POS["y"] += my
+    mouse_arrow.feed(mx, my)
 
 
 class _RAWMOUSE_BTN(ctypes.Structure):
@@ -898,7 +1004,8 @@ _RAWMOUSE_OFF = _RAWHDR_SIZE
 def drain_raw_input():
     """把这一轮积压的 Raw Input 一次性读完（鼠标移动事件非常多，逐条处理很费 CPU）。
 
-    只关心滚轮：读出来的都是内存里的结构体，不做系统调用。
+    只关心两件事：滚轮方向、鼠标位移（给中间的 360° 方向箭头算角度）。
+    读出来的都是内存里的结构体，不做系统调用。
     """
     cb = wintypes.UINT(len(_RAW_BUF))
     n = user32.GetRawInputBuffer(_RAW_BUF, ctypes.byref(cb), _RAWHDR_SIZE)
@@ -911,13 +1018,17 @@ def drain_raw_input():
         # 直接按字节读，别为每条事件创建 ctypes 对象（8kHz 游戏鼠标一秒能发上万条）
         dw_type, dw_size = struct.unpack_from("<II", buf, off)
         if dw_type == RIM_TYPEMOUSE:
-            flags, data = struct.unpack_from("<HH", buf, off + _RAWMOUSE_OFF + 4)
-            if flags & RI_MOUSE_WHEEL:
+            mflags, data = struct.unpack_from("<HH", buf, off + _RAWMOUSE_OFF + 4)
+            if mflags & RI_MOUSE_WHEEL:
                 delta = ctypes.c_short(data).value
                 if delta > 0:
                     _WHEEL["up"] = now
                 elif delta < 0:
                     _WHEEL["down"] = now
+            if mouse_arrow is not None:
+                mx, my = struct.unpack_from("<ii", buf, off + _RAWMOUSE_OFF + 12)
+                abs_flag = struct.unpack_from("<H", buf, off + _RAWMOUSE_OFF)[0]
+                _feed_move(mx, my, abs_flag & MOUSE_MOVE_ABSOLUTE)
         step = (dw_size + 7) & ~7
         if step <= 0:
             break
@@ -940,6 +1051,8 @@ def _on_raw_input(lparam):
             _WHEEL["up"] = now
         elif delta < 0:
             _WHEEL["down"] = now
+    _feed_move(buf.mouse.lLastX, buf.mouse.lLastY,
+               buf.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)
 
 
 def _log_exc():
@@ -970,6 +1083,7 @@ ID_TOGGLE, ID_RELOAD, ID_QUIT, ID_PANEL = 1001, 1002, 1003, 1004
 ID_CLASSIC, ID_EXTENDED, ID_WIDE = 1005, 1006, 1013
 ID_SCALE_DOWN, ID_SCALE_UP, ID_SCALE_RESET, ID_MOVE = 1007, 1008, 1009, 1010
 ID_HK_TOGGLE, ID_HK_QUIT = 1011, 1012
+ID_ARROW = 1014
 CBS_DROPDOWNLIST = 0x0003
 WS_VSCROLL = 0x00200000
 CB_ADDSTRING, CB_SETCURSEL, CB_GETCURSEL = 0x0143, 0x014E, 0x0147
@@ -983,7 +1097,7 @@ HOTKEY_CHOICES = [
 ]
 
 CMD = {"toggle": False, "reload": False, "quit": False, "layout": None,
-       "panel": False, "scale": None, "move": False}
+       "panel": False, "scale": None, "move": False, "redraw": False}
 _TRAY = {"hwnd": None, "hicon": None, "icon": None, "on": False, "visible": True}
 
 
@@ -1178,6 +1292,7 @@ PANEL_CLASSIC_DESC, PANEL_EXTENDED_DESC, PANEL_WIDE_DESC = 2001, 2002, 2004
 PANEL_STATUS = 2003
 WM_SETFONT = 0x0030
 BM_SETCHECK = 0x00F1
+BM_GETCHECK = 0x00F0
 WS_CHILD = 0x40000000
 WS_VISIBLE = 0x10000000
 WS_GROUP = 0x00020000
@@ -1185,10 +1300,11 @@ WS_OVERLAPPEDWINDOW = 0x00CF0000
 BS_AUTORADIOBUTTON = 0x00000009
 BS_GROUPBOX = 0x00000007
 BS_PUSHBUTTON = 0x00000000
+BS_AUTOCHECKBOX = 0x00000003
 _PANEL = {"hwnd": None, "visible": False, "font": None, "title_font": None,
           "classic": None, "extended": None, "wide": None, "status": None,
           "toggle": None, "scale_label": None, "move": None,
-          "hk_toggle": None, "hk_quit": None}
+          "hk_toggle": None, "hk_quit": None, "arrow": None}
 _panel_proc_ref = []
 
 user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint,
@@ -1234,6 +1350,8 @@ def _panel_wndproc(hwnd, msg, wparam, lparam):
             CMD["scale"] = "up"
         elif rid == ID_SCALE_RESET:
             CMD["scale"] = "reset"
+        elif rid == ID_ARROW:
+            set_arrow(user32.SendMessageW(_PANEL["arrow"], BM_GETCHECK, 0, 0) == 1)
         elif rid == ID_MOVE:
             CMD["move"] = True
         elif rid == ID_QUIT:
@@ -1262,6 +1380,8 @@ def panel_update():
     user32.SetWindowTextW(_PANEL["toggle"], "隐藏浮层" if _TRAY["visible"] else "显示浮层")
     if _PANEL["scale_label"]:
         user32.SetWindowTextW(_PANEL["scale_label"], "%d%%" % round(CURRENT_SCALE * 100))
+    if _PANEL["arrow"]:
+        user32.SendMessageW(_PANEL["arrow"], BM_SETCHECK, 1 if ARROW["on"] else 0, 0)
     if _PANEL["move"]:
         user32.SetWindowTextW(_PANEL["move"],
                               "完成移动 (F8)" if _MOVE["on"] else "移动浮窗 (F8)")
@@ -1298,7 +1418,7 @@ def create_panel(show=True):
     sw = user32.GetSystemMetrics(0)
     hwnd = user32.CreateWindowExW(0, PANEL_CLASS, "KeyOverlay 控制面板",
                                   WS_OVERLAPPEDWINDOW, max(20, sw - 470), 60,
-                                  430, 628, None, None, hinst, None)
+                                  430, 666, None, None, hinst, None)
     if not hwnd:
         return None
     _PANEL["hwnd"] = hwnd
@@ -1360,11 +1480,14 @@ def create_panel(show=True):
     control("BUTTON", "+", 232, 448, 46, 32, ID_SCALE_UP, BS_PUSHBUTTON)
     control("BUTTON", "重置", 286, 448, 98, 32, ID_SCALE_RESET, BS_PUSHBUTTON)
 
-    _PANEL["move"] = control("BUTTON", "移动浮窗 (F8)", 24, 494, 170, 36,
+    _PANEL["arrow"] = control("BUTTON", "鼠标方向箭头（360°）", 24, 488, 220, 26,
+                              ID_ARROW, BS_AUTOCHECKBOX)
+
+    _PANEL["move"] = control("BUTTON", "移动浮窗 (F8)", 24, 524, 170, 36,
                              ID_MOVE, BS_PUSHBUTTON)
-    _PANEL["toggle"] = control("BUTTON", "隐藏浮层", 216, 494, 170, 36,
+    _PANEL["toggle"] = control("BUTTON", "隐藏浮层", 216, 524, 170, 36,
                                ID_TOGGLE, BS_PUSHBUTTON)
-    control("BUTTON", "退出程序", 24, 540, 362, 36, ID_QUIT, BS_PUSHBUTTON)
+    control("BUTTON", "退出程序", 24, 570, 362, 36, ID_QUIT, BS_PUSHBUTTON)
     _TRAY["visible"] = True
     if show:
         panel_show()
@@ -1383,6 +1506,9 @@ def reload_art():
     BY1 = max(e["bbox"][3] for e in _CONTENT)
     _TILES.clear()
     _FRAMES.clear()
+    _ARROW_AT["key"] = None         # 鼠标位置可能变了，箭头落点重算
+    if mouse_arrow is not None:
+        mouse_arrow.reset()
     _rebuild_active_vks()
 
 
@@ -1412,6 +1538,12 @@ def main():
                     help="初始按键布局：classic 经典，extended 扩展，wide 五列（不给就用上次的）")
     ap.add_argument("--no-wheel", action="store_true",
                     help="不监听滚轮方向（省一点 CPU，上滚/下滚就不亮了）")
+    ap.add_argument("--arrow", dest="arrow", action="store_true", default=None,
+                    help="强制打开鼠标方向箭头（覆盖 overlay.json 里上次的勾选）")
+    ap.add_argument("--no-arrow", dest="arrow", action="store_false",
+                    help="关掉鼠标背部的 360° 方向箭头（连带不读鼠标位移，再省一点 CPU）")
+    ap.add_argument("--arrow-deg", type=float, default=None,
+                    help="配合 --preview：把箭头摆到指定角度（0=右 90=下 180=左 -90/270=上）")
     ap.add_argument("--panel", dest="panel", action="store_true", default=None,
                     help="启动时打开控制面板（exe 默认不开，脚本模式默认打开）")
     ap.add_argument("--no-panel", dest="panel", action="store_false",
@@ -1458,6 +1590,11 @@ def main():
     if args.preview:
         hit = tuple(v.strip().upper() for v in args.pressed.split(",") if v.strip())
         im = render(pressed=hit, scale=CURRENT_SCALE, bg=args.bg, mouse_yellow=args.mouse_yellow)
+        if args.arrow_deg is not None and args.arrow is not False and mouse_arrow is not None:
+            mouse_arrow.set_state(args.arrow_deg, 1.0)
+            cx, cy, r = _arrow_target(CURRENT_SCALE, args.bg)
+            im = im.copy()
+            mouse_arrow.composite(im, cx, cy, r)
         bg = Image.new("RGBA", im.size, (32, 38, 52, 255))
         bg.alpha_composite(im)
         bg.convert("RGB").save(args.preview)
@@ -1505,7 +1642,15 @@ def main():
         return 1
 
     _MOVE["hwnd"] = hwnd
-    if not args.no_wheel:
+    saved_arrow = load_config().get("arrow")
+    if args.arrow is None:
+        ARROW["on"] = True if saved_arrow is None else bool(saved_arrow)
+    else:
+        ARROW["on"] = bool(args.arrow)
+    ARROW["on"] = ARROW["on"] and mouse_arrow is not None
+    _FEED_MOVE[0] = ARROW["on"]
+    if not args.no_wheel or ARROW["on"]:
+        # 滚轮方向和鼠标位移都靠这一份 Raw Input，注册一次两样都有
         register_wheel(hwnd)
 
     def _save_pos():
@@ -1561,6 +1706,8 @@ def main():
     prev_move = False
     prev_f9 = prev_f10 = False
     visible = True
+    last_arrow = 0.0            # 上次画箭头的时刻（限帧）
+    arrow_drawn = False         # 屏幕上现在这一帧有没有箭头
     print("已启动：%dx%d @ (%d,%d)   F9 隐藏/显示，F10 退出" % (w, h, x, y))
 
     try:
@@ -1604,6 +1751,33 @@ def main():
                                                 SWP_NOZORDER | SWP_NOACTIVATE)
                         paint(hwnd, img)
                 prev_state = state
+
+            # 方向箭头：动就满亮，停手先 hold 一下再淡出；重绘限帧到 fps。
+            # 面板里关掉时靠 CMD["redraw"] 把屏幕上残留那一帧擦掉。
+            if CMD["redraw"]:
+                CMD["redraw"] = False
+                arrow_drawn = False
+                if visible and img is not None:
+                    paint(hwnd, img)
+            if ARROW["on"]:
+                mouse_arrow.update(nowp)
+                if mouse_arrow.active():
+                    if (visible and img is not None
+                            and nowp - last_arrow >= 1.0 / mouse_arrow.CFG["fps"]):
+                        cx, cy, r = _arrow_target(CURRENT_SCALE, args.bg)
+                        frame = img.copy()
+                        if mouse_arrow.composite(frame, cx, cy, r):
+                            paint(hwnd, frame)
+                            arrow_drawn = True
+                        last_arrow = nowp
+                elif arrow_drawn:
+                    if visible and img is not None:
+                        paint(hwnd, img)        # 淡出结束：回到干净的底图
+                    arrow_drawn = False
+            elif arrow_drawn:
+                if visible and img is not None:
+                    paint(hwnd, img)            # 刚关掉：擦掉最后一帧箭头
+                arrow_drawn = False
 
             requested_layout = CMD["layout"]
             CMD["layout"] = None
